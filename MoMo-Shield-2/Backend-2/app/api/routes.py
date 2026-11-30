@@ -952,11 +952,18 @@ async def receive_innofemme_plugin(payload: dict):
     # repeat replacements (observed false alarm: honest second swap).
     swap_ts = event_payload.get("lastSimSwapAt") or data.get("lastSimSwapAt")
     swap_dt = _parse_timestamp(swap_ts) if point != "sim.swap" else None
+    recent_swap_payment = False
     if swap_dt is not None:
         age_hours = (datetime.now(timezone.utc).replace(tzinfo=None) - swap_dt).total_seconds() / 3600
         if 0 <= age_hours <= 48:
             score += 45
             rules_fired.append(f"SIM Swap Recency: subscriber SIM changed {age_hours:.0f}h ago")
+            # Hard gate: a fresh SIM swap means the device/identity may be
+            # hijacked — hold every outbound payment for cooling-off even
+            # when no other signal stacks the score to HIGH (sim_swap run:
+            # payment scored 65 = WARN only, attack got through softly).
+            if point == "payment.authorize" and not bool(data.get("afterDelay")):
+                recent_swap_payment = True
 
     # Paying the exact number the subscriber is on a call with — the
     # scammer directs the victim to send money to the caller's own line.
@@ -1299,7 +1306,10 @@ async def receive_innofemme_plugin(payload: dict):
         else RiskTier.MEDIUM if score >= settings.risk_threshold_medium
         else RiskTier.LOW
     )
-    delay_payment = point == "payment.authorize" and tier == RiskTier.HIGH and not bool(data.get("afterDelay"))
+    delay_payment = (
+        (point == "payment.authorize" and tier == RiskTier.HIGH)
+        or recent_swap_payment
+    ) and not bool(data.get("afterDelay"))
     if delay_payment:
         decision = "delay"
         message = "MoMo Shield: High-risk transfer held for a 10-minute cooling period."
